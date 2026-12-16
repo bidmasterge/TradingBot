@@ -1182,6 +1182,9 @@ class TradingApp:
         self._brackets: dict[str, list[dict]] = {}
         self._top_coin_btns: list[tk.Button] = []
         self._rules: dict[tuple[str, str], tuple[Decimal, Decimal]] = {}
+        self._rules_wait: set[tuple[str, str]] = set()
+        self._rules_failed: set[tuple[str, str]] = set()
+        self._book_places: dict[str, int] = {}
         self.config = load_config()
 
         names = [item["name"] for item in self.config["apis"]]
@@ -3020,8 +3023,8 @@ class TradingApp:
                         row.get("symbol", ""),
                         side_label,
                         f"{size_usdt:,.2f}",
-                        dec_str(entry_px),
-                        dec_str(mark_px),
+                        self._shown_price(sym, entry_px),
+                        self._shown_price(sym, mark_px),
                         f"{pnl:+,.2f}",
                         limit_px,
                         close_pct,
@@ -3035,6 +3038,7 @@ class TradingApp:
                 }
             )
         self.pos_tree.set_rows(table_rows)
+        self._note_price_symbols({str(row.get("symbol") or "") for row in rows})
         self._pos_open_count = len(table_rows)
         self._sync_positions_chrome()
         if self._pos_open_count:
@@ -3574,6 +3578,11 @@ class TradingApp:
             if only_sym and active_sym and sym != active_sym:
                 continue
             side = str(row.get("side", ""))
+            qty_raw = row.get("origQty", "")
+            try:
+                qty_text = dec_str(Decimal(str(qty_raw or "0")))
+            except Exception:
+                qty_text = str(qty_raw)
             table_rows.append(
                 {
                     "values": (
@@ -3581,8 +3590,8 @@ class TradingApp:
                         sym,
                         side,
                         row.get("positionSide") or "—",
-                        row.get("price", ""),
-                        row.get("origQty", ""),
+                        self._shown_price(sym, row.get("price", "")),
+                        qty_text,
                         row.get("status", ""),
                         "✕ Cancel",
                     ),
@@ -3591,6 +3600,7 @@ class TradingApp:
                 }
             )
         self.tree.set_rows(table_rows)
+        self._note_price_symbols({str(row.get("symbol") or "") for row in rows})
         self._open_order_count = len(table_rows)
         self._sync_orders_chrome()
         if self._open_order_count:
@@ -3730,6 +3740,9 @@ class TradingApp:
         rules = self._rules.get((self.market.get(), symbol))
         if rules and rules[0] > 0:
             return price_places(format(rules[0], "f"))
+        saved = self._book_places.get(symbol)
+        if saved is not None:
+            return saved
         if symbol and symbol == getattr(self, "_depth_symbol", "") and hasattr(self, "ask_rows"):
             found: int | None = None
             for _row, _dot, px_lbl, _tot in self.ask_rows + self.bid_rows:
@@ -3740,6 +3753,63 @@ class TradingApp:
             if found is not None:
                 return found
         return None
+
+    def _shown_price(self, symbol: str, raw, fallback: int | None = None) -> str:
+        if raw is None or raw == "":
+            return ""
+        text = str(raw).strip().replace(",", "")
+        if not text:
+            return ""
+        try:
+            px = raw if isinstance(raw, Decimal) else Decimal(text)
+        except Exception:
+            return text
+        if px <= 0:
+            return "0"
+        places = self._price_places_for(symbol)
+        if places is None:
+            places = fallback if fallback is not None else price_places(text)
+        return book_price(px, places)
+
+    def _note_price_symbols(self, symbols: set[str]) -> None:
+        market = "futures" if self.market.get() == "Futures" else "spot"
+        missing: list[str] = []
+        for sym in symbols:
+            key = (market, sym)
+            if not sym or key in self._rules or key in self._rules_wait or key in self._rules_failed:
+                continue
+            self._rules_wait.add(key)
+            missing.append(sym)
+        if not missing or self.loop is None or not self.loop.is_running():
+            return
+        asyncio.run_coroutine_threadsafe(self._prefetch_rules(market, missing), self.loop)
+
+    async def _prefetch_rules(self, market: str, symbols: list[str]) -> None:
+        loaded = False
+        for sym in symbols:
+            key = (market, sym)
+            try:
+                self._rules[key] = await asyncio.to_thread(fetch_rules, market, sym)
+                loaded = True
+            except Exception:
+                self._rules_failed.add(key)
+            finally:
+                self._rules_wait.discard(key)
+
+        if not loaded:
+            return
+
+        def refresh() -> None:
+            if self._closing:
+                return
+            self._show_positions(self._last_position_rows)
+            self._render_order_rows(self._last_order_rows)
+            if self._last_order_history:
+                self._render_order_history(self._last_order_history)
+            if self._last_position_history:
+                self._render_position_history(self._last_position_history)
+
+        self.root.after(0, refresh)
 
     def _render_order_history(self, rows: list) -> None:
         self._last_order_history = list(rows)
@@ -3776,10 +3846,7 @@ class TradingApp:
                 px = Decimal(str(price))
                 if px <= 0:
                     px = Decimal(str(avg))
-                places = self._price_places_for(sym)
-                if places is None and sym in known_places:
-                    places = known_places[sym]
-                price = book_price(px, places)
+                price = self._shown_price(sym, px, known_places.get(sym)) if px > 0 else "—"
             except Exception:
                 price = str(row.get("price") or "—")
             status_color = {"FILLED": BUY, "CANCELED": SELL, "EXPIRED": MUTED_FG, "REJECTED": SELL}.get(status, FG)
@@ -3798,6 +3865,7 @@ class TradingApp:
                 }
             )
         self.order_hist_tree.set_rows(table_rows[:100])
+        self._note_price_symbols({str(row.get("symbol") or "") for row in rows})
         self._order_hist_count = len(table_rows[:100])
         self._sync_orders_chrome()
         if self._order_hist_count:
@@ -3828,11 +3896,11 @@ class TradingApp:
                 qty = row.get("qty") if isinstance(row.get("qty"), Decimal) else Decimal(0)
                 entry = row.get("entry")
                 close_px = row.get("close") if isinstance(row.get("close"), Decimal) else Decimal(0)
-                places = self._price_places_for(sym)
-                if places is None and row.get("places") is not None:
+                places = None
+                if row.get("places") is not None:
                     places = int(row["places"])
-                entry_text = book_price(entry, places) if isinstance(entry, Decimal) else "—"
-                close_text = book_price(close_px, places) if isinstance(close_px, Decimal) else "—"
+                entry_text = self._shown_price(sym, entry, places) if isinstance(entry, Decimal) and entry > 0 else "—"
+                close_text = self._shown_price(sym, close_px, places) if isinstance(close_px, Decimal) and close_px > 0 else "—"
                 table_rows.append(
                     {
                         "values": (
@@ -3851,6 +3919,8 @@ class TradingApp:
                     }
                 )
         self.pos_hist_tree.set_rows(table_rows[:100])
+        if futures:
+            self._note_price_symbols({str(row.get("symbol") or "") for row in rows})
         self._pos_hist_count = len(table_rows[:100])
         self._sync_positions_chrome()
         if self._pos_hist_count:
@@ -4229,6 +4299,22 @@ class TradingApp:
             return
         if symbol and symbol != self._symbol():
             return
+        sym = (symbol or self._symbol() or "").upper()
+        found_places: int | None = None
+        for level in list(asks[:BOOK_LEVELS]) + list(bids[:BOOK_LEVELS]):
+            if not level:
+                continue
+            found_places = price_places(level[0]) if found_places is None else max(found_places, price_places(level[0]))
+        previous = self._book_places.get(sym)
+        if sym and found_places is not None and (previous is None or found_places > previous):
+            self._book_places[sym] = found_places
+            self._show_positions(self._last_position_rows)
+            if self._last_order_rows:
+                self._render_order_rows(self._last_order_rows)
+            if self._last_order_history:
+                self._render_order_history(self._last_order_history)
+            if self._last_position_history:
+                self._render_position_history(self._last_position_history)
         top_asks = asks[:BOOK_LEVELS]
         ask_cum: list[tuple[Decimal, Decimal]] = []
         running_ask = Decimal(0)
