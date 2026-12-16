@@ -860,6 +860,7 @@ class DataTable(tk.Frame):
         on_cell_click=None,
         action_cols: set[int] | None = None,
         input_cols: set[int] | None = None,
+        choice_cols: dict[int, tuple[str, ...]] | None = None,
     ) -> None:
         super().__init__(master, bg=INPUT, highlightthickness=1, highlightbackground=BORDER)
         self._cols = columns
@@ -867,8 +868,9 @@ class DataTable(tk.Frame):
         self._on_cell_click = on_cell_click
         self._action_cols = action_cols or set()
         self._input_cols = input_cols or set()
+        self._choice_cols = choice_cols or {}
         self._input_vars: dict[tuple[str, int], tk.StringVar] = {}
-        self._input_widgets: dict[tuple[str, int], tk.Entry] = {}
+        self._input_widgets: dict[tuple[str, int], tk.Widget] = {}
         self._rows: list[dict] = []
         self._selected: int | None = None
         self._hover: tuple[int | None, int | None] = (None, None)
@@ -925,29 +927,73 @@ class DataTable(tk.Frame):
     def input_values(self, col: int) -> dict[str, str]:
         return {key: var.get().strip() for (key, c), var in self._input_vars.items() if c == col}
 
-    def _ensure_input(self, key: str, col: int, initial: str = "") -> tk.Entry:
+    def _ensure_input(self, key: str, col: int, initial: str = "") -> tk.Widget:
         ident = (key, col)
         if ident not in self._input_vars:
             self._input_vars[ident] = tk.StringVar(value=initial)
         existing = self._input_widgets.get(ident)
         if existing is not None and existing.winfo_exists():
             return existing
-        entry = tk.Entry(
-            self._body,
-            textvariable=self._input_vars[ident],
-            bg=INPUT,
-            fg=FG,
-            insertbackground=FG,
-            relief="flat",
-            justify="right",
-            font=(MONO, 12, "bold"),
-            highlightthickness=1,
-            highlightbackground=BORDER,
-            highlightcolor=PRIMARY,
-        )
-        entry.bind("<MouseWheel>", self._handle_wheel)
+        choices = self._choice_cols.get(col)
+        if choices:
+            entry: tk.Widget = ttk.Combobox(
+                self._body,
+                textvariable=self._input_vars[ident],
+                values=choices,
+                font=(MONO, 11, "bold"),
+                justify="right",
+                state="normal",
+                style="Table.TCombobox",
+            )
+            entry.bind("<Button-1>", self._post_choices, add="+")
+            entry.bind("<MouseWheel>", self._choice_wheel)
+        else:
+            entry = tk.Entry(
+                self._body,
+                textvariable=self._input_vars[ident],
+                bg=INPUT,
+                fg=FG,
+                insertbackground=FG,
+                relief="flat",
+                justify="right",
+                font=(MONO, 12, "bold"),
+                highlightthickness=1,
+                highlightbackground=BORDER,
+                highlightcolor=PRIMARY,
+            )
+            entry.bind("<MouseWheel>", self._handle_wheel)
         self._input_widgets[ident] = entry
         return entry
+
+    def _choices_open(self, widget: tk.Widget) -> bool:
+        try:
+            pop = widget.tk.call("ttk::combobox::PopdownWindow", widget)
+            return bool(int(widget.tk.call("winfo", "ismapped", pop)))
+        except tk.TclError:
+            return False
+
+    def _post_choices(self, event: tk.Event) -> None:
+        widget = event.widget
+        try:
+            if event.x >= widget.winfo_width() - 22:
+                return
+        except tk.TclError:
+            return
+
+        def _open(box: tk.Widget = widget) -> None:
+            if self._choices_open(box):
+                return
+            try:
+                box.tk.call("ttk::combobox::Post", box)
+            except tk.TclError:
+                pass
+
+        widget.after_idle(_open)
+
+    def _choice_wheel(self, event: tk.Event):
+        if self._choices_open(event.widget):
+            return None
+        return self._handle_wheel(event)
 
     def _prune_inputs(self, live_keys: set[str]) -> None:
         for ident in list(self._input_widgets):
@@ -1595,6 +1641,7 @@ class TradingApp:
             on_cell_click=self._on_position_cell_action,
             action_cols={8, 9},
             input_cols={6, 7},
+            choice_cols={7: ("10%", "20%", "50%", "100%")},
         )
         self.pos_tree.pack(fill="both", expand=True, padx=16, pady=(0, 8))
         self.empty_positions = tk.Label(
@@ -1919,6 +1966,24 @@ class TradingApp:
             background=[("readonly", SECONDARY), ("disabled", "#26282d")],
         )
         style.configure(
+            "Table.TCombobox",
+            fieldbackground=INPUT,
+            background=SECONDARY,
+            foreground=FG,
+            arrowcolor=FG,
+            bordercolor=BORDER,
+            lightcolor=INPUT,
+            darkcolor=INPUT,
+            padding=1,
+            arrowsize=12,
+        )
+        style.map(
+            "Table.TCombobox",
+            fieldbackground=[("readonly", INPUT), ("disabled", INPUT)],
+            foreground=[("readonly", FG)],
+            background=[("readonly", SECONDARY), ("active", MUTED)],
+        )
+        style.configure(
             "Treeview",
             background=INPUT,
             fieldbackground=INPUT,
@@ -1941,6 +2006,10 @@ class TradingApp:
         style.configure("Big.TCheckbutton", background=CARD, foreground=FG, font=(SANS, 13))
         style.map("Big.TCheckbutton", background=[("active", CARD)])
         self.root.option_add("*TCombobox*Listbox.font", (SANS, 12))
+        self.root.option_add("*TCombobox*Listbox.background", INPUT)
+        self.root.option_add("*TCombobox*Listbox.foreground", FG)
+        self.root.option_add("*TCombobox*Listbox.selectBackground", "#3d3824")
+        self.root.option_add("*TCombobox*Listbox.selectForeground", FG)
         style.configure(
             "Vertical.TScrollbar",
             background=SECONDARY,
@@ -2934,7 +3003,8 @@ class TradingApp:
             pnl = Decimal(str(row.get("unRealizedProfit") or row.get("unrealizedProfit") or "0"))
             key = f"{sym}|{pos_side}|{'L' if is_long else 'S'}"
             limit_px = self._position_limit_px.get(key, "")
-            close_pct = self._position_close_pct.get(key, "100") or "100"
+            close_pct = (self._position_close_pct.get(key, "100") or "100").replace("%", "").strip() or "100"
+            close_pct = f"{close_pct}%"
             info = {
                 "symbol": str(row.get("symbol") or ""),
                 "amt": amt,
